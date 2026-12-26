@@ -1,0 +1,153 @@
+---
+# Configure le SonarQube cree par Terraform (port 9001).
+# Usage :
+#   ansible-playbook -i inventory.ini sonarqube.yml -e sonar_new_password='MotDePasseFort123!'
+# Pour generer aussi un jeton d'analyse pour Jenkins : ajouter -e generate_token=true
+- name: Configuration de SonarQube (IaC)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    sonar_url: "http://localhost:9001"
+    sonar_admin_user: admin
+    sonar_default_password: admin
+    sonar_project_key: DevOps-AppGestionDesProjets
+    sonar_project_name: DevOps-AppGestionDesProjets
+    sonar_webhook_name: jenkins
+    sonar_webhook_url: "http://192.168.33.10:8080/sonarqube-webhook/"
+    sonar_token_name: jenkins
+    generate_token: false
+
+  tasks:
+    - name: Le nouveau mot de passe admin doit etre fourni
+      ansible.builtin.assert:
+        that:
+          - sonar_new_password is defined
+          - sonar_new_password | length >= 12
+        fail_msg: "Fournir -e sonar_new_password='...' (12 caracteres minimum)"
+
+    - name: Reglage du noyau requis par SonarQube (vm.max_map_count)
+      become: true
+      ansible.builtin.lineinfile:
+        path: /etc/sysctl.conf
+        regexp: '^vm.max_map_count'
+        line: 'vm.max_map_count=262144'
+
+    - name: Application immediate du reglage
+      become: true
+      ansible.builtin.command: sysctl -w vm.max_map_count=262144
+      changed_when: false
+
+    - name: Attendre que SonarQube soit UP
+      ansible.builtin.uri:
+        url: "{{ sonar_url }}/api/system/status"
+        return_content: true
+      register: sonar_status
+      until: sonar_status.json is defined and sonar_status.json.status == 'UP'
+      retries: 40
+      delay: 10
+
+    - name: Verifier si le nouveau mot de passe est deja en place
+      ansible.builtin.uri:
+        url: "{{ sonar_url }}/api/authentication/validate"
+        url_username: "{{ sonar_admin_user }}"
+        url_password: "{{ sonar_new_password }}"
+        force_basic_auth: true
+        return_content: true
+      register: auth_check
+      no_log: true
+
+    - name: Changer le mot de passe admin par defaut
+      ansible.builtin.uri:
+        url: "{{ sonar_url }}/api/users/change_password"
+        method: POST
+        url_username: "{{ sonar_admin_user }}"
+        url_password: "{{ sonar_default_password }}"
+        force_basic_auth: true
+        body_format: form-urlencoded
+        body:
+          login: "{{ sonar_admin_user }}"
+          previousPassword: "{{ sonar_default_password }}"
+          password: "{{ sonar_new_password }}"
+        status_code: 204
+      when: not auth_check.json.valid
+      no_log: true
+
+    - name: Creer le projet
+      ansible.builtin.uri:
+        url: "{{ sonar_url }}/api/projects/create"
+        method: POST
+        url_username: "{{ sonar_admin_user }}"
+        url_password: "{{ sonar_new_password }}"
+        force_basic_auth: true
+        body_format: form-urlencoded
+        body:
+          project: "{{ sonar_project_key }}"
+          name: "{{ sonar_project_name }}"
+        status_code: [200, 400]
+        return_content: true
+      register: project_result
+      changed_when: project_result.status == 200
+      failed_when: project_result.status == 400 and 'already exists' not in (project_result.content | default(''))
+      no_log: true
+
+    - name: Lister les webhooks existants
+      ansible.builtin.uri:
+        url: "{{ sonar_url }}/api/webhooks/list"
+        url_username: "{{ sonar_admin_user }}"
+        url_password: "{{ sonar_new_password }}"
+        force_basic_auth: true
+        return_content: true
+      register: webhooks
+      no_log: true
+
+    - name: Creer le webhook vers Jenkins
+      ansible.builtin.uri:
+        url: "{{ sonar_url }}/api/webhooks/create"
+        method: POST
+        url_username: "{{ sonar_admin_user }}"
+        url_password: "{{ sonar_new_password }}"
+        force_basic_auth: true
+        body_format: form-urlencoded
+        body:
+          name: "{{ sonar_webhook_name }}"
+          url: "{{ sonar_webhook_url }}"
+        status_code: 200
+      when: sonar_webhook_name not in (webhooks.json.webhooks | map(attribute='name') | list)
+      no_log: true
+
+    - name: Remplacer le jeton d'analyse existant (optionnel)
+      ansible.builtin.uri:
+        url: "{{ sonar_url }}/api/user_tokens/revoke"
+        method: POST
+        url_username: "{{ sonar_admin_user }}"
+        url_password: "{{ sonar_new_password }}"
+        force_basic_auth: true
+        body_format: form-urlencoded
+        body:
+          name: "{{ sonar_token_name }}"
+        status_code: [200, 204, 400, 404]
+      when: generate_token | bool
+      no_log: true
+
+    - name: Generer un jeton d'analyse pour Jenkins (optionnel)
+      ansible.builtin.uri:
+        url: "{{ sonar_url }}/api/user_tokens/generate"
+        method: POST
+        url_username: "{{ sonar_admin_user }}"
+        url_password: "{{ sonar_new_password }}"
+        force_basic_auth: true
+        body_format: form-urlencoded
+        body:
+          name: "{{ sonar_token_name }}"
+        status_code: 200
+        return_content: true
+      register: token_result
+      when: generate_token | bool
+      no_log: true
+
+    - name: Afficher le jeton (a copier dans Jenkins, ne jamais le mettre dans GitHub)
+      ansible.builtin.debug:
+        msg: "Jeton : {{ token_result.json.token }}"
+      when: generate_token | bool
