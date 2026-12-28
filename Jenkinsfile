@@ -77,7 +77,8 @@ pipeline {
             steps {
                 sh 'docker build --label app=projets -t ${IMAGE}-backend:$BUILD_NUMBER ./backend'
                 sh 'docker build --label app=projets -t ${IMAGE}-frontend:$BUILD_NUMBER ./frontend'
-                sh 'docker save ${IMAGE}-backend:$BUILD_NUMBER ${IMAGE}-frontend:$BUILD_NUMBER | docker exec -i minikube docker load'
+                sh 'docker build --label app=projets -t ${IMAGE}-eureka:$BUILD_NUMBER ./eureka-server'
+                sh 'docker save ${IMAGE}-backend:$BUILD_NUMBER ${IMAGE}-frontend:$BUILD_NUMBER ${IMAGE}-eureka:$BUILD_NUMBER | docker exec -i minikube docker load'
             }
         }
 
@@ -87,7 +88,7 @@ pipeline {
                 withCredentials([usernamePassword(credentialsId: 'dockerhub', usernameVariable: 'DH_USER', passwordVariable: 'DH_TOKEN')]) {
                     sh '''
                         echo "$DH_TOKEN" | docker login -u "$DH_USER" --password-stdin
-                        for s in backend frontend; do
+                        for s in backend frontend eureka; do
                             for tag in $BUILD_NUMBER latest; do
                                 docker tag $IMAGE-$s:$BUILD_NUMBER $DH_USER/$IMAGE-$s:$tag
                                 docker push $DH_USER/$IMAGE-$s:$tag
@@ -110,6 +111,7 @@ pipeline {
             steps {
                 sh 'sed "s/IMAGE_TAG/$BUILD_NUMBER/g" k8s/app.yaml | kubectl apply -f -'
                 sh 'kubectl rollout status deployment/mysql -n devops --timeout=300s'
+                sh 'kubectl rollout status deployment/eureka -n devops --timeout=300s'
                 sh 'kubectl rollout status deployment/spring -n devops --timeout=300s'
                 sh 'kubectl rollout status deployment/frontend -n devops --timeout=120s'
                 sh 'kubectl get pods,svc -n devops'
@@ -120,6 +122,26 @@ pipeline {
         stage('Test de santé') {
             steps {
                 sh 'curl -sf --retry 30 --retry-delay 5 --retry-all-errors http://localhost:8083/entreprise/all'
+            }
+        }
+
+        // 10b. EUREKA : le backend doit etre enregistre dans le registre
+        stage('Eureka - Vérification') {
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                    sh '''
+                        for i in $(seq 1 20); do
+                            if kubectl exec -n devops deployment/eureka -- wget -qO- http://localhost:8761/eureka/apps | grep -q BACKEND; then
+                                echo "BACKEND est enregistre dans Eureka"
+                                exit 0
+                            fi
+                            echo "Attente de l enregistrement... ($i/20)"
+                            sleep 6
+                        done
+                        echo "BACKEND n est pas enregistre dans Eureka"
+                        exit 1
+                    '''
+                }
             }
         }
 

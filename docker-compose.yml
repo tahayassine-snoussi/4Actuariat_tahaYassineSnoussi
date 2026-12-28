@@ -15,6 +15,15 @@ services:
       timeout: 5s
       retries: 10
 
+  eureka:
+    build: ./eureka-server
+    image: tahayassinesnoussi_4actuariat_appgestiondesprojets-eureka
+    container_name: projets-eureka
+    ports:
+      - "8761:8761"
+    networks:
+      - app-network
+
   backend:
     build: ./backend
     image: tahayassinesnoussi_4actuariat_appgestiondesprojets-backend
@@ -23,11 +32,14 @@ services:
       SPRING_DATASOURCE_URL: jdbc:mysql://db:3306/test_db?createDatabaseIfNotExist=true
       SPRING_DATASOURCE_USERNAME: root
       SPRING_DATASOURCE_PASSWORD: root
+      EUREKA_URL: http://eureka:8761/eureka/
     ports:
       - "8083:8080"
     depends_on:
       db:
         condition: service_healthy
+      eureka:
+        condition: service_started
     networks:
       - app-network
 
